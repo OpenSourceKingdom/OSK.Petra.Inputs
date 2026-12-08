@@ -88,6 +88,21 @@ public class InputSystemBuilderExtensionsTests
     }
 
     [Fact]
+    public void WithDefinition_AttributeWithoutTriggerPhases_DefaultsToStartPhase()
+    {
+        // Arrange
+
+        // Act
+        _builder.WithDefinition("Test", typeof(NoTriggerPhasesDefinition));
+
+        // Assert
+        var config = _builder.BuildConfiguration();
+        var action = config.GetDefinition("Test")?.Actions.FirstOrDefault(a => a.Name == "NoPhases");
+        Assert.NotNull(action);
+        Assert.Equal([InputPhase.Start], action!.TriggerPhases);
+    }
+
+    [Fact]
     public void WithDefinition_FindsUnmarkedMethods()
     {
         // Arrange
