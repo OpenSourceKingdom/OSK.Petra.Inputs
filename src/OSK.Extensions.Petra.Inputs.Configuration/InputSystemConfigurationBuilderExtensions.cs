@@ -64,10 +64,13 @@ public static class InputSystemConfigurationBuilderExtensions
                 var inputActionName = string.IsNullOrWhiteSpace(inputActionAttribute?.ActionName)
                     ? method.Name
                     : inputActionAttribute.ActionName;
+                var triggerPhases = inputActionAttribute?.TriggerPhases.Length > 0
+                    ? inputActionAttribute.TriggerPhases.ToHashSet()
+                    : [InputPhase.Start];
                 var invoker = InvokerFactory.CreateInvoker(definitionType, method);
 
                 definitionBuilder.WithAction(new InputAction(inputActionName,
-                    inputActionAttribute?.TriggerPhases.ToHashSet() ?? [InputPhase.Start],
+                    triggerPhases,
                     inputEventContext => invoker.FastInvoke(inputEventContext.Services.GetRequiredService(definitionType), [inputEventContext]),
                     inputActionAttribute?.Description, inputActionAttribute?.InternalActionGroup));
             }

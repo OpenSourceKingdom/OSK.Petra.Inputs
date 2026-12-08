@@ -34,6 +34,12 @@ public class InputActionAttribute : Attribute
     /// <summary>
     /// The desired trigger phases for the action
     /// </summary>
+    /// <remarks>
+    /// 💡Notes:
+    /// <list type="bullet">
+    /// <item>When left empty, the action triggers on <see cref="InputPhase.Start"/>, the same as a method without this attribute.</item>
+    /// </list>
+    /// </remarks>
     public InputPhase[] TriggerPhases { get; set; } = [];
 
     /// <summary>
