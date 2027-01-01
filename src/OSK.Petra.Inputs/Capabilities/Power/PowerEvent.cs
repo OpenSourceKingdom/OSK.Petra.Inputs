@@ -1,4 +1,5 @@
 ﻿using OSK.Petra.Inputs.Abstractions.Runtime;
+using System;
 
 namespace OSK.Petra.Inputs.Capabilities.Power;
 
@@ -51,11 +52,17 @@ public readonly struct PowerEvent(PowerAxis axis, float power): IInputEvent
     /// <summary>
     /// Creates a power event with the specific power applied to the specific axis
     /// </summary>
+    /// <remarks>
+    /// 💡Notes:
+    /// <list type="bullet">
+    /// <item>The power is limited to -1 to 1, where the sign is the direction on the axis. The neutral axis has no direction, so its power is limited to 0 to 1</item>
+    /// </list>
+    /// </remarks>
     /// <param name="axis">The axis the power is applied to</param>
     /// <param name="power">The amount of power applied</param>
     /// <returns>The created event</returns>
     public static PowerEvent Activate(PowerAxis axis, float power)
-        => new(axis, power < 0 ? 0 : power > 1 ? 1 : power);
+        => new(axis, Math.Clamp(power, axis == PowerAxis.Neutral ? 0 : -1, 1));
 
     #endregion
 
@@ -70,6 +77,13 @@ public readonly struct PowerEvent(PowerAxis axis, float power): IInputEvent
     /// The axis the power is applied to
     /// </summary>
     public PowerAxis Axis { get; } = axis;
+
+    #endregion
+
+    #region Helpers
+
+    internal bool IsActivated(PowerSettings settings)
+        => Math.Abs(Power) >= settings.PowerSensitivityThreshold;
 
     #endregion
 }

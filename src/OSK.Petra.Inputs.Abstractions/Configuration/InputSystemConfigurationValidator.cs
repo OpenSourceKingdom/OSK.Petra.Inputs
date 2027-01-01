@@ -307,16 +307,19 @@ public static class InputSystemConfigurationValidator
                 $"There are {schemesMissingDeviceMaps.Count()} schemes on input configuration {inputConfiguration.GetDisplayName()} that have no device maps, the names are: {string.Join(", ", schemesMissingDeviceMaps.Select(scheme => scheme.Name))}.");
         }
 
-        var totalSchemeDefaults = inputConfiguration.Schemes.Count(scheme => scheme.IsDefault);
-        if (totalSchemeDefaults is 0)
+        foreach (var definitionSchemes in inputConfiguration.Schemes.GroupBy(scheme => scheme.DefinitionName, StringComparer.OrdinalIgnoreCase))
         {
-            return InputConfigurationValidationResult.ForInputConfiguration(inputConfig => inputConfig.Schemes, InputConfigurationValidation.InvalidData,
-                $"There are no schemes marked as default on input configuration {inputConfiguration.GetDisplayName()}.");
-        }
-        if (totalSchemeDefaults > 1)
-        {
-            return InputConfigurationValidationResult.ForInputConfiguration(inputConfig => inputConfig.Schemes, InputConfigurationValidation.InvalidData,
-                $"There are {totalSchemeDefaults} schemes marked as default on input configuration {inputConfiguration.GetDisplayName()}, but only one should be marked.");
+            var totalSchemeDefaults = definitionSchemes.Count(scheme => scheme.IsDefault);
+            if (totalSchemeDefaults is 0)
+            {
+                return InputConfigurationValidationResult.ForInputConfiguration(inputConfig => inputConfig.Schemes, InputConfigurationValidation.InvalidData,
+                    $"There are no schemes marked as default for input definition {definitionSchemes.Key} on input configuration {inputConfiguration.GetDisplayName()}.");
+            }
+            if (totalSchemeDefaults > 1)
+            {
+                return InputConfigurationValidationResult.ForInputConfiguration(inputConfig => inputConfig.Schemes, InputConfigurationValidation.InvalidData,
+                    $"There are {totalSchemeDefaults} schemes marked as default for input definition {definitionSchemes.Key} on input configuration {inputConfiguration.GetDisplayName()}, but only one should be marked.");
+            }
         }
 
         foreach (var scheme in inputConfiguration.Schemes)

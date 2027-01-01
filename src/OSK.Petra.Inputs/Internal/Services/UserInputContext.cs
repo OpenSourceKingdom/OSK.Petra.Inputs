@@ -31,18 +31,18 @@ internal class UserInputContext(int userId): IUserInputContext
 
     public bool TryGetInputState(DeviceIdentity identity, long inputId, [NotNullWhen(true)] out IInputState? state)
     {
+        // Devices can report a specific identity, such as the name of a gamepad, while the input is configured for a generic one
+        var identifier = new DeviceInputIdentifier(identity, inputId);
+        foreach (var context in _deviceContexts.Values.Where(context => identifier.Matches(context.DeviceIdentifier.DeviceIdentity, inputId)))
+        {
+            if (context.TryGetInputState(inputId, out var inputState))
+            {
+                state = inputState;
+                return true;
+            }
+        }
+
         state = null;
-        if (!_deviceContexts.TryGetValue(identity, out var context))
-        {
-            return false;
-        }
-
-        if (context.TryGetInputState(inputId, out var inputState))
-        {
-            state = inputState;
-            return true;
-        }
-
         return false;
     }
 

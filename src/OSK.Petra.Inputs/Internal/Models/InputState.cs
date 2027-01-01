@@ -15,6 +15,7 @@ internal abstract class InputState(IInput input) : IInputState
     private readonly Dictionary<Type, ICapabilityDetails> _detailLookup = [];
 
     private bool _hasStatusBeenSet;
+    private InputPhase? _processedPhase;
 
     private List<IInputState> _consumedStates = [];
 
@@ -33,6 +34,11 @@ internal abstract class InputState(IInput input) : IInputState
     public bool IsNewActivation { get; private set; } = true;
 
     public InputPhase Phase { get; private set; }
+
+    /// <summary>
+    /// Whether actions should run for the current phase. Start and End only trigger once per press, while Active triggers every time the input is processed.
+    /// </summary>
+    internal bool IsPhaseTriggered => Phase is InputPhase.Active || Phase != _processedPhase;
 
     public TimeSpan Duration { get; internal set; }
 
@@ -74,6 +80,12 @@ internal abstract class InputState(IInput input) : IInputState
 
     public void CombinePhase(InputPhase phase)
     {
+        // Pressing an input again after it ended is a new press, so the time it is held starts over
+        if (!_hasStatusBeenSet && Phase is InputPhase.End && phase is InputPhase.Start)
+        {
+            Duration = TimeSpan.Zero;
+        }
+
         Phase = _hasStatusBeenSet
             ? Phase.Combine(phase)
             : phase;
@@ -84,6 +96,7 @@ internal abstract class InputState(IInput input) : IInputState
     public void Reset()
     {
         IsNewActivation = false;
+        _processedPhase = Phase;
         _hasStatusBeenSet = false;
     }
 

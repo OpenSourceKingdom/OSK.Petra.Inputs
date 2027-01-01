@@ -5,6 +5,7 @@ using OSK.Petra.Inputs.Abstractions.Runtime;
 using OSK.Petra.Inputs.Internal.Models;
 using OSK.Petra.Inputs.Ports;
 using System;
+using System.Diagnostics.CodeAnalysis;
 using System.Linq;
 
 namespace OSK.Petra.Inputs.Capabilities.Power;
@@ -53,7 +54,7 @@ public partial class PowerCapability(ICapabilityOptions<PowerCapabilityOptions> 
             }
 
             var combinationInputStates = combinationInput.InputIdentifiers
-                                                         .Select(identifier => context.TryGetInputState(identifier.DeviceIdentity, identifier.InputId, out var state) && !state.IsConsumed() ? state : null)
+                                                         .Select(identifier => TryGetHeldState(context, identifier, out var state) && !state.IsConsumed() ? state : null)
                                                          .Where(state => state is not null)
                                                          .OfType<DeviceInputState>()
                                                          .ToArray();
@@ -83,55 +84,64 @@ public partial class PowerCapability(ICapabilityOptions<PowerCapabilityOptions> 
 
     private void ProcessPowerInput(IUserInputContext context, IInputState state, PowerEvent powerEvent, PowerDetails details, PowerSettings settings)
     {
-        switch (state.Phase)
+        var combinationInput = state.Input as IPowerCombinationInput;
+        var isActivated = combinationInput is null
+            ? powerEvent.IsActivated(settings)
+            // A new combination always starts, even if one of its inputs was released again before the combination was processed
+            : state.IsNewActivation || combinationInput.InputIdentifiers.All(identifier => TryGetHeldState(context, identifier, out _));
+        var canReactivate = settings.AllowReactivation && options.Value.ReactivationTime is not null && details.TimeSinceLastActivation < options.Value.ReactivationTime;
+
+        if (!isActivated && (state.IsNewActivation || state.Phase is InputPhase.End))
         {
-            case InputPhase.End:
-                if (!settings.AllowReactivation || options.Value.ReactivationTime is null || details.TimeSinceLastActivation >= options.Value.ReactivationTime)
-                {
-                    state.Dispose();
-                    LogPowerInputTerminated(logger);
-                }
-                break;
-            default:
+            // An ended input that is part of a combination must remain until the combination has ended as well
+            if (state.IsNewActivation || (!canReactivate && !state.IsConsumed()))
+            {
+                state.Dispose();
+                LogPowerInputTerminated(logger);
+            }
 
-                // No need to track and monitor the input if it's a new event and below the power threshold required to initiate
-                if (state.IsNewActivation && powerEvent.Power < settings.PowerSensitivityThreshold)
-                {
-                    state.Dispose();
-                    LogPowerInputTerminated(logger);
-                    return;
-                }
+            return;
+        }
 
-                var nextPhase = powerEvent.Power >= settings.PowerSensitivityThreshold
-                    ? state.Duration >= options.Value.ActiveTimeThreshold ? InputPhase.Active : InputPhase.Start
-                    : InputPhase.End;
+        var isNewPress = state.IsNewActivation || state.Phase is InputPhase.End;
+        if (isNewPress)
+        {
+            details.ActivationCount = canReactivate && !state.IsNewActivation
+                ? details.ActivationCount + 1
+                : 1;
+        }
 
-                state.CombinePhase(nextPhase);
+        var nextPhase = InputPhase.End;
+        if (isActivated)
+        {
+            nextPhase = isNewPress || state.Duration < options.Value.ActiveTimeThreshold
+                ? InputPhase.Start
+                : InputPhase.Active;
+        }
 
-                var elapsedSeconds = details.TimeSinceLastActivation.TotalSeconds;
-                details.Acceleration = powerEvent.Axis == details.Axis && elapsedSeconds > 0
-                    ? (powerEvent.Power - details.Power) / elapsedSeconds
-                    : 0;
+        state.CombinePhase(nextPhase);
 
-                details.Power = powerEvent.Power;
-                details.Axis = powerEvent.Axis;
-                details.TimeSinceLastActivation = TimeSpan.Zero;
-                details.ActivationCount = settings.AllowReactivation
-                    ? details.ActivationCount + 1
-                    : 1;
+        var power = combinationInput is not null && !isActivated ? 0 : powerEvent.Power;
+        var elapsedSeconds = details.TimeSinceLastActivation.TotalSeconds;
+        details.Acceleration = powerEvent.Axis == details.Axis && elapsedSeconds > 0
+            ? (power - details.Power) / elapsedSeconds
+            : 0;
 
-                if (logger.IsEnabled(LogLevel.Debug))
-                {
-                    LogInputEventProcessed(logger, state.Phase,
-                        state.Input is IPowerCombinationInput combinationInput
-                            ? $"combination [{string.Join(", ", combinationInput.InputIdentifiers.Select(identifier => $"Device: {identifier.DeviceIdentity} Input: {identifier.InputId}"))}]"
-                            : $"single Device: {((DeviceInputState)state).DeviceIdentifier.DeviceIdentity} Input: {((DeviceInputState)state).DeviceInput.Id}");
-                }
+        details.Power = power;
+        details.Axis = powerEvent.Axis;
+        details.TimeSinceLastActivation = TimeSpan.Zero;
 
-                break;
+        if (logger.IsEnabled(LogLevel.Debug))
+        {
+            LogInputEventProcessed(logger, state.Phase,
+                combinationInput is not null
+                    ? $"combination [{string.Join(", ", combinationInput.InputIdentifiers.Select(identifier => $"Device: {identifier.DeviceIdentity} Input: {identifier.InputId}"))}]"
+                    : $"single Device: {((DeviceInputState)state).DeviceIdentifier.DeviceIdentity} Input: {((DeviceInputState)state).DeviceInput.Id}");
         }
     }
 
+    private static bool TryGetHeldState(IUserInputContext context, DeviceInputIdentifier identifier, [NotNullWhen(true)] out IInputState? state)
+        => context.TryGetInputState(identifier.DeviceIdentity, identifier.InputId, out state) && state.Phase is not InputPhase.End;
     #endregion
 
     #region Logging

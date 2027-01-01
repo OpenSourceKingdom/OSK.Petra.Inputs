@@ -1,0 +1,43 @@
+﻿<Project Sdk="Godot.NET.Sdk/4.4.0">
+
+	<PropertyGroup>
+		<TargetFramework>net8.0</TargetFramework>
+		<LangVersion>12</LangVersion>
+		<IncludeBuildOutput>false</IncludeBuildOutput>
+
+		<Description>Provides an implementation for OSK.Inputs to receive and process game input in the Godot game engine. Utilizes .NET dependency injection for input processing</Description>
+		<PackageTags>OpenSourceKingdom, OpenSource, Petra, Game, Framework, Suite, Tool, Input, Process, Keyboard, Mouse, Controller, Xbox, Dual, Shock, Mobile, Godot</PackageTags>
+		<Title>OSK.Petra.Godot.Inputs</Title>
+		<Authors>BlankDev117</Authors>
+		<PackageReadmeFile>README.md</PackageReadmeFile>
+		<RepositoryUrl>https://github.com/OpenSourceKingdom/OSK.Petra.Inputs</RepositoryUrl>
+		<RepositoryType>git</RepositoryType>
+		<PackageLicenseExpression>MIT</PackageLicenseExpression>
+		<GenerateDocumentationFile>true</GenerateDocumentationFile>
+	</PropertyGroup>
+
+	<ItemGroup>
+		<None Include="..\..\README.md" Pack="true" PackagePath="\" />
+	</ItemGroup>
+	
+	<!-- Required Godot injection -->
+	<ItemGroup>
+		<Compile Update="**\*.cs" Pack="true" PackagePath="godot\%(RecursiveDir)%(Filename)%(Extension)" />
+		<None Include="..\OSK.Petra.Godot.targets" Pack="true" PackagePath="buildTransitive\$(MSBuildProjectName).targets" />
+	</ItemGroup>
+	
+	<ItemGroup>
+		<PackageReference Include="OSK.Extensions.Petra.Godot" Version="0.8.0" />
+		<PackageReference Include="OSK.Extensions.Petra.Godot.Roslyn" Version="0.8.0" />
+		<PackageReference Include="OSK.Operations.Workflows" Version="1.1.0" />
+		<PackageReference Include="OSK.Petra.DependencyInjection" Version="0.3.0" />
+		<PackageReference Include="OSK.Petra.Godot.Framework.Build" Version="0.2.0" />
+		<PackageReference Include="OSK.Petra.Godot.Primitives" Version="0.4.3" />
+	</ItemGroup>
+	
+	<ItemGroup>
+	  <ProjectReference Include="..\OSK.Extensions.Petra.Inputs.Configuration\OSK.Extensions.Petra.Inputs.Configuration.csproj" />
+	  <ProjectReference Include="..\OSK.Extensions.Petra.Inputs.Devices\OSK.Extensions.Petra.Inputs.Devices.csproj" />
+	  <ProjectReference Include="..\OSK.Petra.Inputs\OSK.Petra.Inputs.csproj" />
+	</ItemGroup>
+</Project>

@@ -4,6 +4,8 @@ using OSK.Operations.Outputs.Models;
 using OSK.Petra.Inputs.Abstractions;
 using OSK.Petra.Inputs.Abstractions.Configuration;
 using OSK.Petra.Inputs.Abstractions.Runtime;
+using OSK.Petra.Inputs.Capabilities.Pointer;
+using OSK.Petra.Inputs.Capabilities.Power;
 using OSK.Petra.Inputs.Internal.Models;
 using OSK.Petra.Inputs.Notifications;
 using OSK.Petra.Inputs.Options;
@@ -97,10 +99,45 @@ internal partial class InputService : IInputService
 
     public void Update(TimeSpan delta)
     {
-        foreach (var userInputPair in _userContexts.Values.SelectMany(userContext => userContext.GetInputStateSnapshot().Select(state => new { UserContext = userContext, InputState = state })))
+        foreach (var userContext in _userContexts.Values.ToArray())
         {
-            userInputPair.InputState.Duration = userInputPair.InputState.Duration.Add(delta);
-            ProcessInput(userInputPair.UserContext, userInputPair.InputState, delta);
+            var scheme = userContext.Scheme;
+            foreach (var inputState in userContext.GetInputStateSnapshot().ToArray())
+            {
+                // An action can change the scheme, or pause the input, and the remaining inputs no longer apply after that
+                if (!ReferenceEquals(userContext.Scheme, scheme))
+                {
+                    break;
+                }
+                if (inputState.IsDisposed)
+                {
+                    continue;
+                }
+
+                inputState.Duration = inputState.Duration.Add(delta);
+                ProcessInput(userContext, inputState, delta);
+            }
+        }
+    }
+
+    public void UpdateInputCapture(TimeSpan delta)
+    {
+        foreach (var userContext in _userContexts.Values.ToArray())
+        {
+            if (userContext.EditorInputCaptureTimeout?.Delay is not TimeSpan remainingTime)
+            {
+                continue;
+            }
+
+            remainingTime -= delta;
+            if (remainingTime > TimeSpan.Zero)
+            {
+                userContext.EditorInputCaptureTimeout = new SchemeEditorDelay() { Delay = remainingTime };
+                continue;
+            }
+
+            userContext.EditorInputCaptureTimeout = null;
+            _systemNotifier.Notify(new SchemeEditorInputCaptureTimeoutNotification(userContext.UserId));
         }
     }
 
@@ -113,6 +150,11 @@ internal partial class InputService : IInputService
         }
 
         _topologyCatalog = getCatalogOutput.Data;
+        foreach (var userContext in _userContexts.Values)
+        {
+            userContext.Scheme = null;
+        }
+
         return Out.Success();
     }
 
@@ -232,6 +274,15 @@ internal partial class InputService : IInputService
             case UserJoinedNotification userJoinedNotification:
                 AddInputContext(userJoinedNotification.User);
                 break;
+            case UserActiveDefinitionChangeNotification definitionChangeNotification:
+                ActivateDefinitionScheme(definitionChangeNotification.User);
+                break;
+            case UserActiveSchemeChangeNotification schemeChangeNotification:
+                if (_userContexts.TryGetValue(schemeChangeNotification.User.Id, out var schemeUserContext))
+                {
+                    SetScheme(schemeUserContext, _schemeService.GetActiveSchemeForUser(schemeUserContext.UserId));
+                }
+                break;
         }
     }
 
@@ -275,10 +326,7 @@ internal partial class InputService : IInputService
             userContext = AddInputContext(user, setSchemeOutput.Data);
         }
 
-        if (setSchemeOutput.StatusCode.Status == OutputStatus.Updated || userContext.Scheme is null)
-        {
-            userContext.Scheme = setSchemeOutput.Data;
-        }
+        SetScheme(userContext, setSchemeOutput.Data);
 
         var deviceContext = userContext.GetOrAddDevice(deviceNotification.DeviceIdentifier, 
             identifier => GetDeviceOrGeneric(identifier.DeviceIdentity) ?? throw new InvalidOperationException($"Unexpected issue getting a specific or generic device for {identifier.DeviceIdentity}"));
@@ -292,7 +340,12 @@ internal partial class InputService : IInputService
 
         if (userContext.EditorInputCaptureTimeout is not null)
         {
-            _systemNotifier.Notify(new SchemeEditorInputCapturedNotification(userContext.UserId, inputNotification.DeviceIdentifier.DeviceIdentity, input));
+            if (IsCapturable(input, inputNotification.InputEvents))
+            {
+                userContext.EditorInputCaptureTimeout = null;
+                _systemNotifier.Notify(new SchemeEditorInputCapturedNotification(userContext.UserId, inputNotification.DeviceIdentifier.DeviceIdentity, input));
+            }
+
             return;
         }
         if (PauseInput)
@@ -322,18 +375,20 @@ internal partial class InputService : IInputService
 
         if (!inputState.IsConsumed())
         {
+            // The action can change the scheme of the user
+            var scheme = userContext.Scheme;
             var originationSource = inputState.GetOriginationSource();
             var action = originationSource switch
             {
-                DeviceOriginationSource deviceOrigination => userContext.Scheme?.GetDeviceInputMap(deviceOrigination.DeviceIdentifier.DeviceIdentity, deviceOrigination.Input.Id)?.Action,
-                VirtualOriginationSource virtualOrigination => userContext.Scheme?.GetVirtualInputMap(virtualOrigination.VirtualInput)?.Action,
+                DeviceOriginationSource deviceOrigination => scheme?.GetDeviceInputMap(deviceOrigination.DeviceIdentifier.DeviceIdentity, deviceOrigination.Input.Id)?.Action,
+                VirtualOriginationSource virtualOrigination => scheme?.GetVirtualInputMap(virtualOrigination.VirtualInput)?.Action,
                 _ => null
             };
-            if (action is not null && !userContext.IsSuppressed(action.ActionGroup) && action.TriggerPhases.Contains(inputState.Phase))
+            if (action is not null && inputState.IsPhaseTriggered && !userContext.IsSuppressed(action.ActionGroup) && action.TriggerPhases.Contains(inputState.Phase))
             {
                 action.ActionExecutor(new InputEventContext(userContext.UserId, userContext, originationSource, inputState, deltaTime, _serviceProvider));
-                LogInputActionTriggeredDebug(_logger, userContext.UserId, originationSource is DeviceOriginationSource deviceSource ? deviceSource.DeviceIdentifier.ToString() : "Virtual Input", userContext.Scheme?.Name ?? "{Unknown}", action.Name);
-                _systemNotifier.Notify(new ActionExecutedNotification(userContext.UserId, userContext.Scheme!.DefinitionName, action.Name));
+                LogInputActionTriggeredDebug(_logger, userContext.UserId, originationSource is DeviceOriginationSource deviceSource ? deviceSource.DeviceIdentifier.ToString() : "Virtual Input", scheme?.Name ?? "{Unknown}", action.Name);
+                _systemNotifier.Notify(new ActionExecutedNotification(userContext.UserId, scheme!.DefinitionName, action.Name));
             }
         }
 
@@ -406,6 +461,44 @@ internal partial class InputService : IInputService
             default:
                 return null;
         }
+    }
+
+    private void ActivateDefinitionScheme(IInputUser user)
+    {
+        var activeScheme = _schemeService.GetActiveSchemeForUser(user.Id);
+        if (activeScheme is null || !_userContexts.TryGetValue(user.Id, out var userContext))
+        {
+            return;
+        }
+
+        // Continue with the devices the user was already using, if the new definition supports them
+        var setSchemeOutput = _schemeService.SetActiveSchemeForDevice(user.Id, activeScheme.GetDeviceIdentities().First());
+        SetScheme(userContext, setSchemeOutput.IsSuccessful ? setSchemeOutput.Data : null);
+    }
+
+    private static void SetScheme(UserInputContext userContext, InputScheme? scheme)
+    {
+        // Setting a scheme clears the state of all inputs, so it should only be set if it changed
+        if (!ReferenceEquals(userContext.Scheme, scheme))
+        {
+            userContext.Scheme = scheme;
+        }
+    }
+
+    /// <summary>
+    /// Only a press can be captured, so that moving the mouse or releasing the button that started the capture is ignored
+    /// </summary>
+    private static bool IsCapturable(IDeviceInput input, IInputEvent[] inputEvents)
+    {
+        var settings = input is IInput<PowerSettings> powerInput
+            ? powerInput.Settings
+            : new PowerSettings();
+        return inputEvents.Any(inputEvent => inputEvent switch
+        {
+            PowerEvent powerEvent => powerEvent.IsActivated(settings),
+            PointerEvent => false,
+            _ => true
+        });
     }
 
     private UserInputContext AddInputContext(IInputUser user, InputScheme? scheme = null)

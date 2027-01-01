@@ -313,6 +313,42 @@ public class SchemeServiceTests
         Assert.True(result.IsSuccessful);
     }
 
+    [Theory]
+    [InlineData(0, false)]
+    [InlineData(1, true)]
+    [InlineData(4, true)]
+    [InlineData(5, false)]
+    public async Task SavePreferredSchemeAsync_UserIdAtLimits_ReturnsExpected(int userId, bool isSuccessful)
+    {
+        // Arrange - the configuration allows 4 users
+        var scheme = new PreferredInputScheme() { UserId = userId, DefinitionName = "Default", SchemeName = "Default", ConfigurationId = InputConfiguration.GetConfigurationId(DeviceTopologyName.Keyboard, DeviceTopologyName.Mouse) };
+        _mockSchemeRepository.Setup(r => r.SavePreferredSchemeAsync(scheme, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(Out.Success(scheme));
+
+        // Act
+        var result = await _service.SavePreferredSchemeAsync(scheme, TestContext.Current.CancellationToken);
+
+        // Assert
+        Assert.Equal(isSuccessful, result.IsSuccessful);
+    }
+
+    [Fact]
+    public async Task SavePreferredSchemeAsync_CustomSchemeForActiveUser_TakesEffectImmediately()
+    {
+        // Arrange
+        var system = new TestInputSystem();
+        system.Press(TestInputSystem.JumpId);
+        await system.SchemeService.SaveCustomSchemeAsync(system.CreateCustomScheme("Mine", jumpId: 7), SchemeSavePermissions.None, TestContext.Current.CancellationToken);
+
+        // Act
+        await system.SchemeService.SavePreferredSchemeAsync(new PreferredInputScheme() { UserId = 1, ConfigurationId = "Keyboard", DefinitionName = "OnFoot", SchemeName = "Mine" }, TestContext.Current.CancellationToken);
+        system.Press(7);
+
+        // Assert
+        Assert.Equal(["Jump", "Jump"], system.Actions);
+        Assert.Equal("Mine", system.SchemeService.GetActiveSchemeForUser(1)?.Name);
+    }
+
     #endregion
 
     #region SaveCustomSchemeAsync
@@ -371,6 +407,22 @@ public class SchemeServiceTests
 
         // Assert
         Assert.True(result.IsSuccessful);
+    }
+
+    [Theory]
+    [InlineData(SchemeSavePermissions.None, false)]
+    [InlineData(SchemeSavePermissions.Overwrite, true)]
+    public async Task SaveCustomSchemeAsync_NameAlreadyExists_OnlySavesWithOverwrite(SchemeSavePermissions permissions, bool isSuccessful)
+    {
+        // Arrange
+        var system = new TestInputSystem();
+        await system.SchemeService.SaveCustomSchemeAsync(system.CreateCustomScheme("Mine", jumpId: 7), SchemeSavePermissions.None, TestContext.Current.CancellationToken);
+
+        // Act
+        var result = await system.SchemeService.SaveCustomSchemeAsync(system.CreateCustomScheme("Mine", jumpId: 8), permissions, TestContext.Current.CancellationToken);
+
+        // Assert
+        Assert.Equal(isSuccessful, result.IsSuccessful);
     }
 
     #endregion
@@ -449,6 +501,23 @@ public class SchemeServiceTests
         Assert.True(result.IsSuccessful);
     }
 
+    [Fact]
+    public async Task DeleteCustomSchemeAsync_ActiveScheme_ReturnsToDefaultScheme()
+    {
+        // Arrange
+        var system = new TestInputSystem();
+        system.Press(TestInputSystem.JumpId);
+        await system.SchemeService.SaveCustomSchemeAsync(system.CreateCustomScheme("Mine", jumpId: 7), SchemeSavePermissions.None, TestContext.Current.CancellationToken);
+        await system.SchemeService.SavePreferredSchemeAsync(new PreferredInputScheme() { UserId = 1, ConfigurationId = "Keyboard", DefinitionName = "OnFoot", SchemeName = "Mine" }, TestContext.Current.CancellationToken);
+
+        // Act
+        await system.SchemeService.DeleteCustomSchemeAsync("OnFoot", "Mine", TestContext.Current.CancellationToken);
+
+        // Assert
+        Assert.Equal("Keyboard", system.SchemeService.GetActiveSchemeForUser(1)?.Name);
+        Assert.DoesNotContain(system.SchemeService.GetInputSchemes("Keyboard", "OnFoot"), scheme => scheme.IsCustom);
+    }
+
     #endregion
 
     #region GetInputSchemes
@@ -519,6 +588,28 @@ public class SchemeServiceTests
 
         // Assert
         Assert.True(result.IsSuccessful);
+    }
+
+    #endregion
+
+    #region LoadSchemeConfigurationAsync
+
+    [Fact]
+    public async Task LoadSchemeConfigurationAsync_PreferredCustomScheme_RunsActionsOfDefinition()
+    {
+        // Arrange
+        var system = new TestInputSystem();
+        system.Repository.Setup(m => m.GetCustomSchemesAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(Out.Success<IEnumerable<CustomInputScheme>>([system.CreateCustomScheme("Mine", jumpId: 7)]));
+        system.Repository.Setup(m => m.GetPreferredSchemesAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(Out.Success<IEnumerable<PreferredInputScheme>>([new() { UserId = 1, ConfigurationId = "Keyboard", DefinitionName = "OnFoot", SchemeName = "Mine" }]));
+
+        // Act
+        await system.SchemeService.LoadSchemeConfigurationAsync(TestContext.Current.CancellationToken);
+        system.Press(7);
+
+        // Assert
+        Assert.Equal(["Jump"], system.Actions);
     }
 
     #endregion

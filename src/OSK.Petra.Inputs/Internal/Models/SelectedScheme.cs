@@ -129,7 +129,7 @@ internal class SelectedScheme: ISelectedScheme
             _configuredMaps.Remove(action.Name);
         }
 
-        var currentInputKvp = _configuredMaps.Where(kvp => kvp.Value.Item2.InputId == input.Id);
+        var currentInputKvp = _configuredMaps.Where(kvp => kvp.Value.Item1 == deviceIdentity && kvp.Value.Item2.InputId == input.Id);
         if (currentInputKvp.Any())
         {
             var foundInput = currentInputKvp.First();

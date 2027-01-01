@@ -367,6 +367,25 @@ public class InputSystemConfigurationValidatorTests
         Assert.Equal(ConfigurationType.InputConfiguration, result.ConfigurationType);
     }
 
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    public void ValidateConfiguration_TwoDefinitionsOnSameDevice_RequiresDefaultSchemeForEach(bool secondIsDefault, bool isValid)
+    {
+        // Arrange
+        var actions = new[] { new InputAction("Move", new HashSet<InputPhase> { InputPhase.Start }, ctx => { }) };
+        var config = new InputConfiguration(new[] { DeviceTopologyName.Keyboard });
+        config.AddScheme(new InputScheme("OnFoot", "Scheme", [new() { DeviceIdentity = DeviceIdentities.GenericKeyboard, InputMaps = [] }], isDefault: true, isCustom: false));
+        config.AddScheme(new InputScheme("Vehicle", "Scheme", [new() { DeviceIdentity = DeviceIdentities.GenericKeyboard, InputMaps = [] }], isDefault: secondIsDefault, isCustom: false));
+        var configuration = new InputSystemConfiguration([config], [new ActionDefinition("OnFoot", actions, isDefault: true), new ActionDefinition("Vehicle", actions, isDefault: false)], new InputSystemJoinPolicy() { MaxUsers = 1 }, new([]));
+
+        // Act
+        var result = InputSystemConfigurationValidator.ValidateConfiguration(configuration);
+
+        // Assert
+        Assert.Equal(isValid, result.IsValid);
+    }
+
     #endregion
 
     #region ValidateJoinPolicy

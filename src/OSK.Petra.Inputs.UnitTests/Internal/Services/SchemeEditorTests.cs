@@ -226,6 +226,43 @@ public class SchemeEditorTests
         _mockSystemNotifier.Verify(n => n.Notify(It.Is<SchemeEditorInputCaptureInitiatedNotification>(x => true)), Times.Once);
     }
 
+    [Fact]
+    public void InitiateInputCapture_InputPressed_MapsInputAndResumesActions()
+    {
+        // Arrange
+        var system = new TestInputSystem();
+        var editor = CreateEditor(system);
+        editor.CreateNewScheme();
+        system.Actions.Clear();
+
+        // Act - releasing the input that was already held must not be captured
+        editor.InitiateInputCapture(editor.DefinitionNavigator.Current!.GetAction("Jump")!);
+        system.Release(TestInputSystem.JumpId);
+        system.Press(7);
+        system.Press(TestInputSystem.MoveId);
+
+        // Assert
+        Assert.Equal(7, editor.SelectedScheme.ConfiguredInputMaps.Single().Items.Single().InputId);
+        Assert.Equal(["Move"], system.Actions);
+    }
+
+    [Fact]
+    public void InitiateInputCapture_TimedOut_CanCaptureAgain()
+    {
+        // Arrange
+        var system = new TestInputSystem();
+        var editor = CreateEditor(system);
+        var action = editor.DefinitionNavigator.Current!.GetAction("Jump")!;
+        editor.InitiateInputCapture(action, TimeSpan.FromSeconds(1));
+
+        // Act
+        system.InputService.UpdateInputCapture(TimeSpan.FromSeconds(2));
+        var result = editor.InitiateInputCapture(action);
+
+        // Assert
+        Assert.True(result.IsSuccessful);
+    }
+
     #endregion
 
     #region AbortInputCapture
@@ -330,6 +367,36 @@ public class SchemeEditorTests
         Assert.Equal(SchemeEditorUpdateTarget.NewScheme, target);
     }
 
+    [Fact]
+    public void CreateNewScheme_CustomSchemesAllowed_IsEditable()
+    {
+        // Arrange
+        var editor = CreateEditor(new TestInputSystem());
+
+        // Act
+        editor.CreateNewScheme();
+
+        // Assert
+        Assert.False(editor.SelectedScheme.IsReadonly);
+        Assert.Equal("New Scheme", editor.SelectedScheme.Name);
+    }
+
+    [Theory]
+    [InlineData(1, true)]
+    [InlineData(2, false)]
+    public void CreateNewScheme_InputConfigurationIndex_ReturnsExpected(int index, bool isSuccessful)
+    {
+        // Arrange - there is a configuration for the keyboard and one for the gamepad
+        var editor = CreateEditor(new TestInputSystem());
+
+        // Act
+        var result = editor.CreateNewScheme(index);
+
+        // Assert
+        Assert.Equal(isSuccessful, result.IsSuccessful);
+        Assert.Equal(isSuccessful ? "Gamepad" : "Keyboard", editor.InputConfigurationNavigator.Current!.Id);
+    }
+
     #endregion
 
     #region DeleteSchemeAsync
@@ -382,6 +449,47 @@ public class SchemeEditorTests
         _mockSchemeService.Verify(m => m.SaveCustomSchemeAsync(It.IsAny<CustomInputScheme>(), It.IsAny<SchemeSavePermissions>()), Times.Never);
     }
 
+    [Fact]
+    public async Task SaveSchemeAsync_NewPreferredScheme_IsStoredAndUsed()
+    {
+        // Arrange
+        var system = new TestInputSystem();
+        var editor = CreateEditor(system);
+        editor.CreateNewScheme();
+        editor.SelectedScheme.SetName("Mine");
+        editor.SelectedScheme.MakePreferred();
+        MapInputs(system, editor, 7, 8, 9);
+
+        // Act
+        var result = await editor.SaveSchemeAsync(TestContext.Current.CancellationToken);
+        system.Press(7);
+
+        // Assert
+        Assert.True(result.IsSuccessful);
+        system.Repository.Verify(m => m.SaveCustomInputScheme(It.Is<CustomInputScheme>(scheme => scheme.Name == "Mine" && scheme.DeviceMaps.Single().InputMaps.Count == 3), It.IsAny<CancellationToken>()), Times.Once);
+        Assert.Equal("Mine", editor.SelectedScheme.Name);
+        Assert.False(editor.SelectedScheme.IsNew);
+        Assert.Equal("Jump", system.Actions.Last());
+    }
+
+    [Fact]
+    public async Task SaveSchemeAsync_NewSchemeWithExistingName_ReturnsError()
+    {
+        // Arrange
+        var system = new TestInputSystem();
+        await system.SchemeService.SaveCustomSchemeAsync(system.CreateCustomScheme("Mine", jumpId: 7), SchemeSavePermissions.None, TestContext.Current.CancellationToken);
+        var editor = CreateEditor(system);
+        editor.CreateNewScheme();
+        editor.SelectedScheme.SetName("Mine");
+        MapInputs(system, editor, 7, 8, 9);
+
+        // Act
+        var result = await editor.SaveSchemeAsync(TestContext.Current.CancellationToken);
+
+        // Assert
+        Assert.False(result.IsSuccessful);
+    }
+
     #endregion
 
     #region GetDevicePage
@@ -405,6 +513,26 @@ public class SchemeEditorTests
 
         // Assert
         Assert.Null(result);
+    }
+
+    #endregion
+
+    #region Helpers
+
+    private static SchemeEditor CreateEditor(TestInputSystem system)
+    {
+        // The user is created by their first input
+        system.Press(TestInputSystem.JumpId);
+        return new SchemeEditor(system.UserManager.GetUser(1)!, system.Catalog, system.SchemeService, system.ConfigurationProvider, system.UserManager, system.Notifier);
+    }
+
+    private static void MapInputs(TestInputSystem system, SchemeEditor editor, params int[] inputIds)
+    {
+        var device = system.Catalog.GetDevice(DeviceIdentities.GenericKeyboard)!;
+        foreach (var (action, inputId) in editor.SelectedScheme.UnpairedActions.Zip(inputIds))
+        {
+            editor.SelectedScheme.SetInputMap(DeviceIdentities.GenericKeyboard, action, device.GetInput(inputId)!);
+        }
     }
 
     #endregion

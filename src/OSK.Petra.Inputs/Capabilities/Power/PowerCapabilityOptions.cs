@@ -20,5 +20,11 @@ public class PowerCapabilityOptions: CapabilityOptions
     /// The minimum amount of time an input must remain in the <see cref="InputPhase.Start"/>
     /// phase before transitioning to <see cref="InputPhase.Active"/>.
     /// </summary>
+    /// <remarks>
+    /// 💡Notes:
+    /// <list type="bullet">
+    /// <item>The start phase only triggers an action when the input is pressed, so nothing triggers between the press and this time</item>
+    /// </list>
+    /// </remarks>
     public TimeSpan ActiveTimeThreshold { get; set; } = TimeSpan.FromSeconds(.1);
 }
