@@ -29,7 +29,7 @@
 	<ItemGroup>
 		<PackageReference Include="OSK.Extensions.Petra.Godot" Version="0.8.0" />
 		<PackageReference Include="OSK.Extensions.Petra.Godot.Roslyn" Version="0.8.0" />
-		<PackageReference Include="OSK.Operations.Workflows" Version="1.0.0" />
+		<PackageReference Include="OSK.Operations.Workflows" Version="1.1.0" />
 		<PackageReference Include="OSK.Petra.DependencyInjection" Version="0.3.0" />
 		<PackageReference Include="OSK.Petra.Godot.Framework.Build" Version="0.2.0" />
 		<PackageReference Include="OSK.Petra.Godot.Primitives" Version="0.4.3" />

@@ -16,8 +16,8 @@
 	<ItemGroup>
 		<ProjectReference Include="..\OSK.Petra.Inputs.Abstractions\OSK.Petra.Inputs.Abstractions.csproj" />
 		<PackageReference Include="Microsoft.Extensions.Logging.Abstractions" Version="10.0.10" />
-		<PackageReference Include="OSK.DataStructures" Version="2.1.0" />
-		<PackageReference Include="PolySharp" Version="1.16.0">
+		<PackageReference Include="OSK.DataStructures" Version="2.2.0" />
+		<PackageReference Include="PolySharp" Version="1.17.1">
 			<PrivateAssets>all</PrivateAssets>
 			<IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
 		</PackageReference>
