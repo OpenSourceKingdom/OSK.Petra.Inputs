@@ -46,6 +46,9 @@ internal class InputSystem(IInputSystemConfigurationProvider configurationProvid
 
     public void Update(TimeSpan deltaTime)
     {
+        // Input can be captured while the game is paused, such as from a settings menu
+        inputService.UpdateInputCapture(deltaTime);
+
         if (PauseInput)
         {
             return;

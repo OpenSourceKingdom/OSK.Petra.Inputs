@@ -11,7 +11,7 @@ public class PowerDetails: ICapabilityDetails
     #region Variables
 
     /// <summary>
-    /// The amount of power applied to the input
+    /// The amount of power applied to the input, from -1 to 1. The sign is the direction on the <see cref="Axis"/>, so only directional inputs can be negative
     /// </summary>
     public double Power { get; internal set; }
 

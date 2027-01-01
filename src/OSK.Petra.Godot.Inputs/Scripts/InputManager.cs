@@ -125,12 +125,18 @@ public abstract partial class InputManager: Node, IInputManager
                     o.MaxPositionEntries = _configuration.DefaultPointerSettings.MaxRecordsPerPointer;
                 });
             }
-            if (_configuration.DefaultPointerSettings is not null)
+            if (_configuration.DefaultPowerSettings is not null)
             {
                 inputSystemConifgurationBuilder.WithCapabilityOptions<PowerCapabilityOptions>(o =>
                 {
-                    o.ReactivationTime = _configuration.DefaultPowerSettings.TapReactivationTime;
-                    o.ActiveTimeThreshold = _configuration.DefaultPowerSettings.ActiveTimeThreshold;
+                    if (_configuration.DefaultPowerSettings.TapReactivationTime is not null)
+                    {
+                        o.ReactivationTime = _configuration.DefaultPowerSettings.TapReactivationTime;
+                    }
+                    if (_configuration.DefaultPowerSettings.ActiveTimeThreshold is not null)
+                    {
+                        o.ActiveTimeThreshold = _configuration.DefaultPowerSettings.ActiveTimeThreshold;
+                    }
                 });
             }
 

@@ -78,7 +78,7 @@ Add an `InputEventManager` node below the module, and give it an `InputManagerCo
 |---|---|
 | `InputManagerConfiguration` | The number of local players, how players and devices join, and the action definitions |
 | `ActionDefinitionResource` | A name, the C# script with the actions, and the input schemes. Mark one definition as default |
-| `InputSchemeResource` | A name and the device maps. Mark one scheme as default for each combination of devices |
+| `InputSchemeResource` | A name and the device maps. Mark one scheme as default for each combination of devices in a definition |
 | `DeviceMapResource` | The device type, then its inputs. Changing the device type clears the inputs |
 | `SimpleInputResource` | One key, button or stick axis, and its action |
 | `CombinationInputResource` | Several keys or buttons that are held together, and their action |
@@ -104,13 +104,12 @@ An input goes through these phases:
 
 | Phase | When |
 |---|---|
-| `Start` | The input was just pressed, until it has been held for `ActiveTimeThreshold` (0.1 seconds by default) |
-| `Active` | The input is still held after that |
-| `End` | The input was released |
+| `Start` | Once, when the input is pressed |
+| `Active` | On every update, once the input has been held for `ActiveTimeThreshold` (0.1 seconds by default) |
+| `End` | Once, when the input is released |
 
-**An action runs on every update while its phase lasts**, not once per phase. With the default threshold, holding a button runs a `Start` action
-several times. For actions that should only run once per press, such as jumping, set `ActiveTimeThreshold` to 1 millisecond.
-
+Nothing runs between the press and the threshold. An input that's released before the threshold goes from `Start` to `End` without being `Active`.
+Pointers, such as the mouse, are always `Active`.
 ### Reading the input
 
 The `IInputEventContext` of an action contains:
@@ -118,13 +117,14 @@ The `IInputEventContext` of an action contains:
 - `UserId`: The player who used the input.
 - `DeltaTime`: The time since the last update.
 - `Services`: The services of the input system.
-- `GetInputDetails<PowerDetails>()`: The `Power` from 0 to 1, `Acceleration` and `Axis` of a key, button, trigger or stick.
+- `GetInputDetails<PowerDetails>()`: The `Power`, `Acceleration` and `Axis` of a key, button, trigger or stick, and its `ActivationCount` for taps.
+  The power is from 0 to 1, or from -1 to 1 for a stick, where left and up are negative in Godot.
 - `GetInputFeature<PointerFeature>()`: The pointers of the player, such as the mouse.
 
 ```csharp
 public class AimActions
 {
-    [InputAction(TriggerPhases = [InputPhase.Start, InputPhase.Active])]
+    [InputAction(TriggerPhases = [InputPhase.Active])]
     public void Aim(IInputEventContext context)
     {
         if (context.TryGetInputFeature<PointerFeature>(out var pointers) && pointers.GetPrimaryPointer() is { } pointer)
@@ -134,6 +134,9 @@ public class AimActions
     }
 }
 ```
+
+To detect a double tap, set `ReactivationTime` to the longest time allowed between two taps. `ActivationCount` is then 2 when the input is pressed
+again within that time.
 
 The velocity and acceleration of a pointer are only tracked when `MaxPositionEntries` is set (`MaxRecordsPerPointer` in Godot).
 
@@ -158,6 +161,18 @@ if (output.IsSuccessful)
     inputSystem.UserManager.PairDevice(output.Data.Id, deviceIdentifier);
 }
 ```
+
+## Switching between definitions
+
+Each player uses the actions of one definition at a time, starting with the default one. Change it when the controls change, such as when a player
+enters a vehicle:
+
+```csharp
+inputSystem.UserManager.SetActiveDefinition(userId, "Vehicle");
+```
+
+- It takes effect right away. Inputs that are still held must be pressed again before they run the new actions.
+- If the new definition has no scheme for the device that's being used, nothing happens until the player uses a device that it does support.
 
 ## Pausing and suppressing input
 
@@ -195,6 +210,47 @@ var prompt = string.Join(" + ", glyphs.Select(glyph => glyph.Text));
 
 It's empty until the player has used a device. Listen for `UserActiveSchemeChangeNotification` to update a prompt when they switch devices.
 
+## Rebinding
+
+Players can choose between the schemes of a definition. Save their choice as a preferred scheme, which takes effect right away:
+
+```csharp
+await inputSystem.SchemeService.SavePreferredSchemeAsync(new PreferredInputScheme
+{
+    UserId = userId,
+    ConfigurationId = InputConfiguration.GetConfigurationId(DeviceTopologyName.Keyboard),
+    DefinitionName = "Player",
+    SchemeName = "Keyboard"
+});
+```
+
+To let players create their own schemes, implement `ISchemeRepository` with `AllowCustomSchemes` set to true, and register it:
+
+```csharp
+services.AddGodotInputSystem(config => config.UseSchemeRepository(typeof(MySchemeRepository)));
+```
+
+Then use the scheme editor, such as from a settings menu:
+
+```csharp
+var output = await inputSystem.SchemeService.GetSchemeEditorAsync(userId);
+var editor = output.Data;
+
+editor.CreateNewScheme();
+editor.SelectedScheme.SetName("My controls");
+editor.SelectedScheme.MakePreferred();
+
+// The next key or button the player presses is used for this action
+editor.InitiateInputCapture(editor.SelectedScheme.UnpairedActions[0], captureTimeout: TimeSpan.FromSeconds(5));
+```
+
+- Listen for `SchemeEditorInputCapturedNotification` and `SchemeEditorInputCaptureTimeoutNotification` to continue with the next action.
+- Call `SaveSchemeAsync` once `UnpairedActions` is empty. It returns an error if an action has no input, or if the name of a new scheme is already used.
+- Mouse movement can't be captured. Use `SelectedScheme.SetInputMap` for it instead.
+- Custom schemes can't contain combinations, so the editor needs a single input for those actions.
+- The default repository only keeps the preferred schemes in memory, so they're lost when the game closes.
+- A repository only needs to store the names of the actions and the ids of their inputs. The actions themselves come from the definition.
+
 ## Notifications
 
 `IInputSystem.Notifier` has an event for each kind of notification:
@@ -219,13 +275,9 @@ inputSystem.Notifier.OnUserNotification += notification =>
 
 | Setting | Godot resource | Default | What it does |
 |---|---|---|---|
-| `PowerCapabilityOptions.ActiveTimeThreshold` | `InputPowerSettingsResource` | 0.1 seconds | How long an input is held before it's `Active` |
-| `PowerCapabilityOptions.ReactivationTime` | `InputPowerSettingsResource` | None | How long a released input is kept to detect taps. Leave it empty, see the known limitations |
+| `PowerCapabilityOptions.ActiveTimeThreshold` | `InputPowerSettingsResource` | 0.1 seconds | How long an input must be held to become `Active` |
+| `PowerCapabilityOptions.ReactivationTime` | `InputPowerSettingsResource` | None | The longest time between two taps. Without it, taps aren't counted |
 | `PointerCapabilityOptions.MaxPositionEntries` | `PointerSettingsResource` | 0 | How many positions are kept to calculate the velocity of a pointer |
-
-In Godot, set both `DefaultPowerSettings` and `DefaultPointerSettings`, or neither. The power settings are ignored without the pointer settings, and
-with only the pointer settings no input works at all. When using
-`InputPowerSettingsResource`, fill in all of its values. For `TapReactivationTime`, add a `NullableTimeSpan` without a value.
 
 ## Configuring in code
 
@@ -234,7 +286,7 @@ The builder creates the same configuration without resources, such as for anothe
 ```csharp
 var configuration = InputSystemConfigurationFactory.Create(config => config
     .WithJoinPolicy(new InputSystemJoinPolicy { MaxUsers = 2 })
-    .WithCapabilityOptions<PowerCapabilityOptions>(options => options.ActiveTimeThreshold = TimeSpan.FromMilliseconds(1))
+    .WithCapabilityOptions<PowerCapabilityOptions>(options => options.ReactivationTime = TimeSpan.FromSeconds(0.3))
     .WithDefinition<PlayerActions>("Player", definition => definition
         .MakeDefault()
         .WithScheme("Keyboard", scheme => scheme
@@ -256,15 +308,5 @@ var configuration = InputSystemConfigurationFactory.Create(config => config
 3. Call `IInputSystem.InitializeAsync` with a configuration.
 4. Send each input to `IInputSystem.Notifier` as a `DeviceInputNotification`, with a `PowerEvent` or `PointerEvent`.
 5. Call `IInputSystem.Update` every frame, so that held inputs keep running their actions.
-
-## Known limitations
-
-- Changing a player's definition with `SetActiveDefinition` doesn't change their scheme, so the actions of the old definition keep running. Only one
-  scheme can be the default for a combination of devices, even across definitions.
-- Stick axes only report right and down. Left and up are reported as no power.
-- Combinations don't work on gamepads that report their own name, such as an Xbox controller.
-- Taps can't be counted. `PowerDetails.ActivationCount` also increases while an input is held, and with a `ReactivationTime`, pressing an input again
-  within that time counts as another release.
-- Rebinding isn't finished. The scheme editor can't save a new scheme yet, and a custom scheme can't be used as a player's preferred scheme.
 
 For more information on the project architecture, please see related information on the design in the [Hub](https://opensourcekingdom.github.io/OSK.Hub/).

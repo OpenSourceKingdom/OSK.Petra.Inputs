@@ -27,5 +27,5 @@ public partial class InputPowerSettingsResource: Resource
     /// The amount of power that must be supplied to be considered a valid activation
     /// </summary>
     [Export]
-    public float PowerSensitivityThreshold { get; set; }
+    public float PowerSensitivityThreshold { get; set; } = .1f;
 }

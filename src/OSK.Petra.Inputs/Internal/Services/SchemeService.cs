@@ -143,36 +143,34 @@ internal partial class SchemeService(IInputSystemConfigurationProvider configura
         {
             return Out.DataNotFound<InputScheme>($"No user with the id {userId} exists.");
         }
-        if (_activeUserSchemesLookup.TryGetValue(userId, out var activeScheme) && activeScheme.ContainsTopology(deviceIdentity.TopologyName))
-        {
-            return Out.Success(activeScheme);
-        }
-
-        var inputConfiguration = configurationProvider.Configuration.GetBestFitInputConfiguration(deviceIdentity);
-        if (inputConfiguration is null)
-        {
-            return Out.InvalidRequest<InputScheme>($"No input configuration exists that supports the device identity {deviceIdentity}.");
-        }
 
         var definition = configurationProvider.Configuration.GetDefinition(user.ActiveDefinitionName) ?? configurationProvider.Configuration.Definitions.First(definition => definition.IsDefault);
-        activeScheme = GetActiveScheme(userId, definition, inputConfiguration);
-        _activeUserSchemesLookup[userId] = activeScheme;
-
-        if (logger.IsEnabled(LogLevel.Information))
+        if (_activeUserSchemesLookup.TryGetValue(userId, out var activeScheme))
         {
-            LogNewActiveSchemeInformation(logger, user.Id, inputConfiguration.GetDisplayName(), definition.Name, activeScheme.Name);
+            if (!activeScheme.DefinitionName.Equals(definition.Name, StringComparison.OrdinalIgnoreCase))
+            {
+                _activeUserSchemesLookup.Remove(userId);
+            }
+            else if (activeScheme.ContainsTopology(deviceIdentity.TopologyName))
+            {
+                return Out.Success(activeScheme);
+            }
         }
 
-        systemNotifier.Notify(new UserActiveSchemeChangeNotification(user, inputConfiguration, definition.Name, activeScheme.Name));
+        var inputConfiguration = configurationProvider.Configuration.GetBestFitInputConfiguration(deviceIdentity, definition.Name);
+        if (inputConfiguration is null)
+        {
+            return Out.InvalidRequest<InputScheme>($"No input configuration exists that supports the device identity {deviceIdentity} for the action definition {definition.Name}.");
+        }
 
-        return Out.Updated(activeScheme);
+        return Out.Updated(ActivateScheme(user, definition, inputConfiguration));
     }
 
     public async Task<Output> SavePreferredSchemeAsync(PreferredInputScheme scheme, CancellationToken cancellationToken = default)
     {
-        if (scheme.UserId < 0 || scheme.UserId >= configurationProvider.Configuration.JoinPolicy.MaxUsers)
+        if (!IsValidUserId(scheme.UserId))
         {
-            return Out.InvalidRequest($"The provided user id must be non-zero and less than the max users ({configurationProvider.Configuration.JoinPolicy.MaxUsers}) for the input system.");
+            return Out.InvalidRequest($"The provided user id must be between 1 and the max users ({configurationProvider.Configuration.JoinPolicy.MaxUsers}) for the input system.");
         }
 
         if (string.IsNullOrWhiteSpace(scheme.DefinitionName))
@@ -196,8 +194,15 @@ internal partial class SchemeService(IInputSystemConfigurationProvider configura
             return Out.DataNotFound($"No input scheme named '{scheme.SchemeName}' exists for the definition '{scheme.DefinitionName}' for the input  '{scheme.ConfigurationId}'");
         }
 
-        // Fix scheme not taking effect
-        return await schemeRepository.SavePreferredSchemeAsync(scheme, cancellationToken);
+        var saveOutput = await schemeRepository.SavePreferredSchemeAsync(scheme, cancellationToken);
+        if (!saveOutput.IsSuccessful)
+        {
+            return saveOutput;
+        }
+
+        CachePreferredScheme(scheme);
+        RefreshActiveSchemes();
+        return Out.Success();
     }
 
     public async Task<Output> SaveCustomSchemeAsync(CustomInputScheme scheme, SchemeSavePermissions savePermissions, CancellationToken cancellationToken = default)
@@ -220,25 +225,20 @@ internal partial class SchemeService(IInputSystemConfigurationProvider configura
                 : Out.InvalidRequest($"There was a validation error with the custom scheme: {Environment.NewLine}{schemeValidation.Message}");
         }
 
+        if (savePermissions is not SchemeSavePermissions.Overwrite
+            && GetCustomInputSchemes(InputConfiguration.GetConfigurationId(scheme.GetDeviceIdentities()), scheme.DefinitionName).Any(customScheme => customScheme.Name.Equals(scheme.Name, StringComparison.OrdinalIgnoreCase)))
+        {
+            return Out.DuplicateData($"The scheme name {scheme.Name} already exists on input definition {scheme.DefinitionName}, if overwriting is desired then ensure the save flag is set correctly.");
+        }
+
         var saveOutput = await schemeRepository.SaveCustomInputScheme(scheme, cancellationToken);
         if (!saveOutput.IsSuccessful)
         {
             return saveOutput;
         }
 
-        var configurationId = InputConfiguration.GetConfigurationId(scheme.GetDeviceIdentities());
-        if (!_customSchemeLookup.TryGetValue(configurationId, out var configurationSchemeLookup))
-        {
-            configurationSchemeLookup = [];
-            _customSchemeLookup[configurationId] = configurationSchemeLookup;
-        }
-        if (!configurationSchemeLookup.TryGetValue(scheme.DefinitionName, out var definitionSchemeLookup))
-        {
-            definitionSchemeLookup = [];
-            configurationSchemeLookup[scheme.DefinitionName] = definitionSchemeLookup;
-        }
-
-        definitionSchemeLookup[scheme.Name] = scheme.ToInputScheme();
+        CacheCustomScheme(scheme);
+        RefreshActiveSchemes();
         return Out.Success();
     }
 
@@ -252,55 +252,31 @@ internal partial class SchemeService(IInputSystemConfigurationProvider configura
             return Out.Success();
         }
 
-        return await schemeRepository.DeleteCustomSchemeAsync(definitionName, schemeName, cancellationToken);
+        var deleteOutput = await schemeRepository.DeleteCustomSchemeAsync(definitionName, schemeName, cancellationToken);
+        if (!deleteOutput.IsSuccessful)
+        {
+            return deleteOutput;
+        }
+
+        foreach (var definitionSchemeLookup in _customSchemeLookup.Values)
+        {
+            if (definitionSchemeLookup.TryGetValue(definitionName, out var schemeLookup))
+            {
+                schemeLookup.Remove(schemeName);
+            }
+        }
+
+        RefreshActiveSchemes();
+        return deleteOutput;
     }
 
     public async Task<Output> LoadSchemeConfigurationAsync(CancellationToken cancellationToken = default)
     {
         _customSchemeLookup.Clear();
         _userPreferredSchemesLookup.Clear();
+        _activeUserSchemesLookup.Clear();
 
-        var getUserPreferredSchemes = await schemeRepository.GetPreferredSchemesAsync(cancellationToken);
-        if (getUserPreferredSchemes.IsSuccessful)
-        {
-            // Only take one preferred scheme for each definition, even if the repository returns multiples.
-            // There should only ever be 1 preferred scheme per definition, so multiples would indicate either a
-            // mistake in the repository or some malicious intent
-            foreach (var userPreferredScheme in getUserPreferredSchemes.Data.Where(preferredScheme =>
-            {
-                if (preferredScheme.UserId < 0 || preferredScheme.UserId > configurationProvider.Configuration.JoinPolicy.MaxUsers)
-                {
-                    return false;
-                }
-
-                var inputConfiguration = configurationProvider.Configuration.GetInputConfiguration(preferredScheme.ConfigurationId);
-                if (inputConfiguration is null)
-                {
-                    return false;
-                }
-
-                return inputConfiguration.GetScheme(preferredScheme.DefinitionName, preferredScheme.SchemeName) is not null;
-            }))
-            {
-                if (!_userPreferredSchemesLookup.TryGetValue(userPreferredScheme.UserId, out var inputConfigurationSchemeLookup))
-                {
-                    inputConfigurationSchemeLookup = [];
-                    _userPreferredSchemesLookup[userPreferredScheme.UserId] = inputConfigurationSchemeLookup;
-                }
-                if (!inputConfigurationSchemeLookup.TryGetValue(userPreferredScheme.ConfigurationId, out var definitionSchemeLookup))
-                {
-                    definitionSchemeLookup = [];
-                    inputConfigurationSchemeLookup[userPreferredScheme.ConfigurationId] = definitionSchemeLookup;
-                }
-
-                definitionSchemeLookup[userPreferredScheme.DefinitionName] = userPreferredScheme;
-            }
-        }
-        else
-        {
-            LogLoadActiveInputFailedWarning(logger, getUserPreferredSchemes.GetErrorString());
-        }
-
+        // Custom schemes are loaded first, since they can be the preferred scheme of a user
         if (schemeRepository.AllowCustomSchemes)
         {
             var getCustomSchemesOutput = await schemeRepository.GetCustomSchemesAsync(cancellationToken);
@@ -308,25 +284,32 @@ internal partial class SchemeService(IInputSystemConfigurationProvider configura
             {
                 foreach (var customScheme in getCustomSchemesOutput.Data)
                 {
-                    var configurationId = InputConfiguration.GetConfigurationId(customScheme.GetDeviceIdentities());
-                    if (!_customSchemeLookup.TryGetValue(configurationId, out var configurationSchemeLookup))
-                    {
-                        configurationSchemeLookup = new();
-                        _customSchemeLookup[configurationId] = configurationSchemeLookup;
-                    }
-                    if (!configurationSchemeLookup.TryGetValue(customScheme.DefinitionName, out var definitionSchemeLookup))
-                    {
-                        definitionSchemeLookup = new();
-                        configurationSchemeLookup[customScheme.DefinitionName] = definitionSchemeLookup;
-                    }
-
-                    definitionSchemeLookup[customScheme.Name] = customScheme.ToInputScheme();
+                    CacheCustomScheme(customScheme);
                 }
             }
             else
             {
                 LogLoadCustomSchemesFailedWarning(logger, getCustomSchemesOutput.GetErrorString());
             }
+        }
+
+        var getUserPreferredSchemes = await schemeRepository.GetPreferredSchemesAsync(cancellationToken);
+        if (getUserPreferredSchemes.IsSuccessful)
+        {
+            // Only take one preferred scheme for each definition, even if the repository returns multiples.
+            // There should only ever be 1 preferred scheme per definition, so multiples would indicate either a
+            // mistake in the repository or some malicious intent
+            foreach (var userPreferredScheme in getUserPreferredSchemes.Data.Where(preferredScheme
+                => IsValidUserId(preferredScheme.UserId)
+                    && configurationProvider.Configuration.GetInputConfiguration(preferredScheme.ConfigurationId) is not null
+                    && GetInputSchemes(preferredScheme.ConfigurationId, preferredScheme.DefinitionName).Any(scheme => scheme.Name.Equals(preferredScheme.SchemeName, StringComparison.OrdinalIgnoreCase))))
+            {
+                CachePreferredScheme(userPreferredScheme);
+            }
+        }
+        else
+        {
+            LogLoadActiveInputFailedWarning(logger, getUserPreferredSchemes.GetErrorString());
         }
 
         return Out.Success();
@@ -341,18 +324,92 @@ internal partial class SchemeService(IInputSystemConfigurationProvider configura
             ? schemeLookup.Values
             : [];
 
-    private InputScheme GetActiveScheme(int userId, ActionDefinition definition, InputConfiguration inputConfiguration)
-    {
-        var preferredScheme = GetPreferredInputScheme(userId, inputConfiguration.Id, definition.Name);
+    private bool IsValidUserId(int userId)
+        => userId >= 1 && userId <= configurationProvider.Configuration.JoinPolicy.MaxUsers;
 
-        InputScheme? activeScheme = null;
-        if (preferredScheme is not null)
+    private void CachePreferredScheme(PreferredInputScheme scheme)
+    {
+        if (!_userPreferredSchemesLookup.TryGetValue(scheme.UserId, out var inputConfigurationSchemeLookup))
         {
-            activeScheme = inputConfiguration.Schemes.Concat(GetCustomInputSchemes(inputConfiguration.Id, definition.Name)).FirstOrDefault(scheme => scheme.Name.Equals(preferredScheme.Value.SchemeName));
+            inputConfigurationSchemeLookup = [];
+            _userPreferredSchemesLookup[scheme.UserId] = inputConfigurationSchemeLookup;
+        }
+        if (!inputConfigurationSchemeLookup.TryGetValue(scheme.ConfigurationId, out var definitionSchemeLookup))
+        {
+            definitionSchemeLookup = new(StringComparer.OrdinalIgnoreCase);
+            inputConfigurationSchemeLookup[scheme.ConfigurationId] = definitionSchemeLookup;
         }
 
-        activeScheme ??= inputConfiguration.Schemes.First(scheme => scheme.IsDefault);
+        definitionSchemeLookup[scheme.DefinitionName] = scheme;
+    }
+
+    private void CacheCustomScheme(CustomInputScheme scheme)
+    {
+        var definition = configurationProvider.Configuration.GetDefinition(scheme.DefinitionName);
+        if (definition is null)
+        {
+            return;
+        }
+
+        var configurationId = InputConfiguration.GetConfigurationId(scheme.GetDeviceIdentities());
+        if (!_customSchemeLookup.TryGetValue(configurationId, out var configurationSchemeLookup))
+        {
+            configurationSchemeLookup = new(StringComparer.OrdinalIgnoreCase);
+            _customSchemeLookup[configurationId] = configurationSchemeLookup;
+        }
+        if (!configurationSchemeLookup.TryGetValue(definition.Name, out var definitionSchemeLookup))
+        {
+            definitionSchemeLookup = new(StringComparer.OrdinalIgnoreCase);
+            configurationSchemeLookup[definition.Name] = definitionSchemeLookup;
+        }
+
+        // A repository can only store the names of actions, so the scheme must use the actions of the definition to be able to run them
+        var deviceMaps = scheme.DeviceMaps.Select(deviceMap => new DeviceInputMap()
+        {
+            DeviceIdentity = deviceMap.DeviceIdentity,
+            InputMaps = [.. deviceMap.InputMaps.Select(map => new { Action = definition.GetAction(map.Action.Name), map.InputId })
+                                               .Where(map => map.Action is not null)
+                                               .Select(map => new DeviceInputActionMap(map.Action!, map.InputId))]
+        });
+        definitionSchemeLookup[scheme.Name] = new InputScheme(definition.Name, scheme.Name, deviceMaps, isDefault: false, isCustom: true);
+    }
+
+    private void RefreshActiveSchemes()
+    {
+        foreach (var (userId, activeScheme) in _activeUserSchemesLookup.ToArray())
+        {
+            var user = userManager.GetUser(userId);
+            var definition = configurationProvider.Configuration.GetDefinition(activeScheme.DefinitionName);
+            var inputConfiguration = configurationProvider.Configuration.GetInputConfiguration(InputConfiguration.GetConfigurationId(activeScheme.GetDeviceIdentities()));
+            if (user is not null && definition is not null && inputConfiguration is not null
+                && !ReferenceEquals(GetActiveScheme(userId, definition, inputConfiguration), activeScheme))
+            {
+                ActivateScheme(user, definition, inputConfiguration);
+            }
+        }
+    }
+
+    private InputScheme ActivateScheme(IInputUser user, ActionDefinition definition, InputConfiguration inputConfiguration)
+    {
+        var activeScheme = GetActiveScheme(user.Id, definition, inputConfiguration);
+        _activeUserSchemesLookup[user.Id] = activeScheme;
+
+        if (logger.IsEnabled(LogLevel.Information))
+        {
+            LogNewActiveSchemeInformation(logger, user.Id, inputConfiguration.GetDisplayName(), definition.Name, activeScheme.Name);
+        }
+
+        systemNotifier.Notify(new UserActiveSchemeChangeNotification(user, inputConfiguration, definition.Name, activeScheme.Name));
         return activeScheme;
+    }
+
+    private InputScheme GetActiveScheme(int userId, ActionDefinition definition, InputConfiguration inputConfiguration)
+    {
+        var schemes = GetInputSchemes(inputConfiguration.Id, definition.Name).ToArray();
+        var preferredScheme = GetPreferredInputScheme(userId, inputConfiguration.Id, definition.Name);
+
+        return schemes.FirstOrDefault(scheme => preferredScheme is not null && scheme.Name.Equals(preferredScheme.Value.SchemeName, StringComparison.OrdinalIgnoreCase))
+            ?? schemes.First(scheme => scheme.IsDefault);
     }
 
     #endregion

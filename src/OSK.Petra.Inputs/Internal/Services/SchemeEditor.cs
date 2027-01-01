@@ -24,6 +24,7 @@ internal class SchemeEditor: ISchemeEditor
     #region Variables
 
     private InputAction? _targetAction;
+    private TimeSpan? _captureTimeout;
 
     private readonly IInputUser _user;
     private readonly ISchemeService _schemeService;
@@ -55,9 +56,14 @@ internal class SchemeEditor: ISchemeEditor
 
         systemNotifier.OnSystemNotification += systemNotification =>
         {
-            if (systemNotification is SchemeEditorInputCapturedNotification inputCapturedNotification)
+            switch (systemNotification)
             {
-                CaptureInput(inputCapturedNotification.UserId, inputCapturedNotification.DeviceIdentity, inputCapturedNotification.Input);
+                case SchemeEditorInputCapturedNotification inputCapturedNotification:
+                    CaptureInput(inputCapturedNotification.UserId, inputCapturedNotification.DeviceIdentity, inputCapturedNotification.Input);
+                    break;
+                case SchemeEditorInputCaptureTimeoutNotification inputCaptureTimeoutNotification when inputCaptureTimeoutNotification.UserId == _user.Id:
+                    _targetAction = null;
+                    break;
             }
         };
     }
@@ -99,6 +105,7 @@ internal class SchemeEditor: ISchemeEditor
         }
 
         _targetAction = action;
+        _captureTimeout = captureTimeout;
         _systemNotifier.Notify(new SchemeEditorInputCaptureInitiatedNotification(_user.Id, captureTimeout));
         return Out.Success();
     }
@@ -150,7 +157,12 @@ internal class SchemeEditor: ISchemeEditor
             return Out.InvalidRequest("Unable to create an input scheme as it is not supported.");
         }
 
-        RefreshEditor(isNew: true);
+        if (inputConfigurationId.HasValue && !InputConfigurationNavigator.TryNavigate(inputConfigurationId.Value))
+        {
+            return Out.InvalidRequest($"Unable to create an input scheme as there is no input configuration at index {inputConfigurationId}.");
+        }
+
+        UpdateSelectedScheme(isNew: true, readOnlyOverride: null);
 
         TryPubishEditorEvent(SchemeEditorUpdateTarget.NewScheme);
 
@@ -193,10 +205,11 @@ internal class SchemeEditor: ISchemeEditor
             {
                 DefinitionName = DefinitionNavigator.Current!.Name,
                 Name = SelectedScheme.Name,
-                DeviceMaps = []
+                DeviceMaps = [.. InputConfigurationNavigator.Current!.TopologyNames.Select(CreateDeviceMap)]
             };
+            var savePermissions = SelectedScheme.IsNew ? SchemeSavePermissions.None : SchemeSavePermissions.Overwrite;
 
-            var saveOutput = await _schemeService.SaveCustomSchemeAsync(scheme, SchemeSavePermissions.Overwrite, cancellationToken);
+            var saveOutput = await _schemeService.SaveCustomSchemeAsync(scheme, savePermissions, cancellationToken);
             if (!saveOutput.IsSuccessful)
             {
                 return saveOutput;
@@ -205,16 +218,20 @@ internal class SchemeEditor: ISchemeEditor
 
         if (_selectedScheme.InitiallyPreferred != _selectedScheme.IsPreferred)
         {
-            return await _schemeService.SavePreferredSchemeAsync(new PreferredInputScheme()
+            var savePreferredOutput = await _schemeService.SavePreferredSchemeAsync(new PreferredInputScheme()
             {
                 ConfigurationId = InputConfigurationNavigator.Current!.Id,
                 DefinitionName = DefinitionNavigator.Current!.Name,
                 SchemeName = _selectedScheme.Name,
                 UserId = _user.Id
-            });
+            }, cancellationToken);
+            if (!savePreferredOutput.IsSuccessful)
+            {
+                return savePreferredOutput;
+            }
         }
 
-        RefreshEditor(isNew: false);
+        RefreshEditor(isNew: false, schemeName: _selectedScheme.Name);
         TryPubishEditorEvent(SchemeEditorUpdateTarget.SaveScheme);
 
         return Out.Success();
@@ -224,11 +241,21 @@ internal class SchemeEditor: ISchemeEditor
 
     #region Helpers
 
-    internal void RefreshEditor(bool isNew, bool? readOnlyOverride = null)
+    internal void RefreshEditor(bool isNew, bool? readOnlyOverride = null, string? schemeName = null)
     {
-        UpdateNavigators();
+        SetupSchemeNavigator(schemeName);
         UpdateSelectedScheme(isNew: isNew, readOnlyOverride: readOnlyOverride);
     }
+
+    /// <summary>
+    /// Creates a map for every device of the input configuration, even if it has no inputs, since the devices determine which input configuration a scheme belongs to
+    /// </summary>
+    private DeviceInputMap CreateDeviceMap(DeviceTopologyName topologyName)
+        => new()
+        {
+            DeviceIdentity = _deviceSchemeDescriptors.TryGetValue(topologyName, out var device) ? device.Identity : new DeviceIdentity(topologyName),
+            InputMaps = [.. _selectedScheme.ConfiguredInputMaps.Where(deviceMap => deviceMap.DeviceIdentity.TopologyName == topologyName).SelectMany(deviceMap => deviceMap.Items)]
+        };
 
     private void CaptureInput(int userId, DeviceIdentity deviceIdentity, IDeviceInput input)
     {
@@ -245,16 +272,16 @@ internal class SchemeEditor: ISchemeEditor
         {
             return;
         }
-        if (!_deviceSchemeDescriptors.TryGetValue(deviceIdentity.TopologyName, out var expectedDevice))
+        if (!_deviceSchemeDescriptors.TryGetValue(deviceIdentity.TopologyName, out var expectedDevice)
+            || (!expectedDevice.IsGenericDevice() && expectedDevice.Identity != deviceIdentity))
         {
-            return;
-        }
-        if (!expectedDevice.IsGenericDevice() && expectedDevice.Identity != deviceIdentity)
-        {
+            // The scheme does not use this device, so keep waiting for one that it does
+            _systemNotifier.Notify(new SchemeEditorInputCaptureInitiatedNotification(_user.Id, _captureTimeout));
             return;
         }
 
-        _selectedScheme.SetInputMap(deviceIdentity, _targetAction, input);
+        // The device can report a specific identity while the scheme is for a generic one
+        _selectedScheme.SetInputMap(expectedDevice.Identity, _targetAction, input);
         _targetAction = null;
     }
 
@@ -265,7 +292,7 @@ internal class SchemeEditor: ISchemeEditor
             return;
         }
 
-        _deviceSchemeDescriptors.Count();
+        _deviceSchemeDescriptors.Clear();
         foreach (var topologyName in configuration.TopologyNames)
         {
             var devicePage = GetDevicePage(topologyName);
@@ -292,7 +319,9 @@ internal class SchemeEditor: ISchemeEditor
         {
             SetDefaultDeviceDescriptors(navigationEvent.Current);
             SetupDefinitionNavigator();
+            SetupSchemeNavigator();
 
+            UpdateSelectedScheme(isNew: false, readOnlyOverride: null);
             TryPubishEditorEvent(SchemeEditorUpdateTarget.InputConfigurationNavigation);
         };
 
@@ -302,7 +331,8 @@ internal class SchemeEditor: ISchemeEditor
     [MemberNotNull(nameof(DefinitionNavigator))]
     private void SetupDefinitionNavigator()
     {
-        DefinitionNavigator = new CollectionNavigator<ActionDefinition>(_inputConfigurationProvider.Configuration.Definitions, wrapNavigation: true);
+        DefinitionNavigator = new CollectionNavigator<ActionDefinition>(_inputConfigurationProvider.Configuration.Definitions.Where(definition
+            => InputConfigurationNavigator.Current!.Schemes.Any(scheme => scheme.DefinitionName.Equals(definition.Name, StringComparison.OrdinalIgnoreCase))), wrapNavigation: true);
         DefinitionNavigator.Navigated += _ =>
         {
             SetupSchemeNavigator();
@@ -313,9 +343,14 @@ internal class SchemeEditor: ISchemeEditor
     }
 
     [MemberNotNull(nameof(SchemeNavigator))]
-    private void SetupSchemeNavigator()
+    private void SetupSchemeNavigator(string? schemeName = null)
     {
-        SchemeNavigator = new CollectionNavigator<InputScheme>(InputConfigurationNavigator.Current!.Schemes.Where(scheme => scheme.DefinitionName.Equals(DefinitionNavigator.Current!.Name)), wrapNavigation: true);
+        var schemes = InputConfigurationNavigator.Current!.Schemes.Where(scheme => scheme.DefinitionName.Equals(DefinitionNavigator.Current!.Name, StringComparison.OrdinalIgnoreCase))
+            .Concat(_schemeService.GetInputSchemes(InputConfigurationNavigator.Current.Id, DefinitionNavigator.Current!.Name).Where(scheme => scheme.IsCustom))
+            .Distinct()
+            .ToList();
+        SchemeNavigator = new CollectionNavigator<InputScheme>(schemes, wrapNavigation: true);
+        SchemeNavigator.TryNavigate(schemes.FindIndex(scheme => scheme.Name.Equals(schemeName, StringComparison.OrdinalIgnoreCase)));
         SchemeNavigator.Navigated += _ =>
         {
             UpdateSelectedScheme(isNew: false, readOnlyOverride: null);
@@ -331,15 +366,16 @@ internal class SchemeEditor: ISchemeEditor
         Debug.Assert(SchemeNavigator.Current is not null);
 
         var preferredScheme = _schemeService.GetPreferredInputScheme(_user.Id, InputConfigurationNavigator.Current.Id, DefinitionNavigator.Current.Name);
-        var isPreferred = preferredScheme is not null && preferredScheme.Value.SchemeName.Equals(SchemeNavigator.Current.Name);
+        var isPreferred = !isNew && preferredScheme is not null && preferredScheme.Value.SchemeName.Equals(SchemeNavigator.Current.Name);
 
         var schemeName = isNew ? "New Scheme" : SchemeNavigator.Current.Name;
         var currentMaps = isNew
             ? []
-            : SchemeNavigator.Current.DeviceMaps.Select(deviceMap => new DeviceMapPairing<DeviceInputActionMap>(deviceMap.DeviceIdentity, deviceMap.InputMaps));
+            : SchemeNavigator.Current.DeviceMaps.Select(deviceMap => new DeviceMapPairing<DeviceInputActionMap>(
+                _deviceSchemeDescriptors.TryGetValue(deviceMap.DeviceIdentity.TopologyName, out var device) ? device.Identity : deviceMap.DeviceIdentity, deviceMap.InputMaps));
         var availableInputs = _deviceSchemeDescriptors.Select(kvp => new DeviceMapPairing<IDeviceInput>(kvp.Value.Identity, kvp.Value.Inputs));
 
-        _selectedScheme = new SelectedScheme(SchemeNavigator.Current.Name, readOnlyOverride.GetValueOrDefault(!SchemeNavigator.Current.IsCustom), isPreferred, isNew, DefinitionNavigator.Current.Actions, availableInputs, currentMaps);
+        _selectedScheme = new SelectedScheme(schemeName, readOnlyOverride.GetValueOrDefault(!isNew && !SchemeNavigator.Current.IsCustom), isPreferred, isNew, DefinitionNavigator.Current.Actions, availableInputs, currentMaps);
     }
 
     private void TryPubishEditorEvent(SchemeEditorUpdateTarget updateTarget)

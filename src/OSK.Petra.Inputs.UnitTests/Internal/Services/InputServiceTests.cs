@@ -5,6 +5,7 @@ using OSK.Petra.Inputs.Abstractions;
 using OSK.Petra.Inputs.Abstractions.Configuration;
 using OSK.Petra.Inputs.Abstractions.Runtime;
 using OSK.Petra.Inputs.Capabilities.Pointer;
+using OSK.Petra.Inputs.Capabilities.Power;
 using OSK.Petra.Inputs.Internal;
 using OSK.Petra.Inputs.Internal.Models;
 using OSK.Petra.Inputs.Internal.Services;
@@ -275,6 +276,22 @@ public class InputServiceTests
         // Assert
         Assert.True(capability.ProcessCalled);
         Assert.Equal(delta, capability.ReceivedDeltaTime);
+    }
+
+    [Fact]
+    public void Update_ActionPausesInput_StopsRemainingInputs()
+    {
+        // Arrange
+        var system = new TestInputSystem(InputPhase.Active);
+        system.Press(TestInputSystem.JumpId);
+        system.Press(TestInputSystem.MoveId);
+        system.OnAction = () => system.InputService.PauseInput = true;
+
+        // Act
+        system.Update(frames: 10);
+
+        // Assert
+        Assert.Equal(["Jump"], system.Actions);
     }
 
     #endregion
@@ -676,6 +693,79 @@ public class InputServiceTests
 
         // Act
         _service.ProcessNotificationForTest(notification);
+    }
+
+    [Fact]
+    public void ProcessUserNotification_DefinitionChanged_UsesActionsOfNewDefinition()
+    {
+        // Arrange
+        var system = new TestInputSystem();
+        system.Press(TestInputSystem.JumpId);
+        system.Release(TestInputSystem.JumpId);
+
+        // Act
+        system.UserManager.SetActiveDefinition(1, "Vehicle");
+        system.Press(TestInputSystem.JumpId);
+
+        // Assert
+        Assert.Equal(["Jump", "Honk"], system.Actions);
+    }
+
+    [Fact]
+    public void ProcessUserNotification_DefinitionChangedWhileHeld_StopsOldAction()
+    {
+        // Arrange
+        var system = new TestInputSystem(InputPhase.Active);
+        system.Press(TestInputSystem.JumpId);
+
+        // Act
+        system.UserManager.SetActiveDefinition(1, "Vehicle");
+        system.Update(frames: 10);
+
+        // Assert
+        Assert.Empty(system.Actions);
+        Assert.Equal("VehicleKeyboard", system.SchemeService.GetActiveSchemeForUser(1)?.Name);
+    }
+
+    [Fact]
+    public void ProcessUserNotification_DefinitionWithoutSchemeForDevice_StopsActions()
+    {
+        // Arrange
+        var system = new TestInputSystem();
+        system.Send(DeviceIdentities.GenericGamepad, TestInputSystem.JumpId, PowerEvent.Full());
+
+        // Act
+        system.UserManager.SetActiveDefinition(1, "Vehicle");
+        system.Send(DeviceIdentities.GenericGamepad, TestInputSystem.MoveId, PowerEvent.Full());
+
+        // Assert
+        Assert.Equal(["Jump"], system.Actions);
+        Assert.Null(system.SchemeService.GetActiveSchemeForUser(1));
+    }
+
+    #endregion
+
+    #region UpdateInputCapture
+
+    [Fact]
+    public void UpdateInputCapture_TimeoutPassed_StopsCaptureAndNotifies()
+    {
+        // Arrange
+        var system = new TestInputSystem();
+        system.Press(TestInputSystem.JumpId);
+        var timeouts = new List<SchemeEditorInputCaptureTimeoutNotification>();
+        system.Notifier.OnSystemNotification += notification => timeouts.AddRange(new[] { notification }.OfType<SchemeEditorInputCaptureTimeoutNotification>());
+        system.Notifier.Notify(new SchemeEditorInputCaptureInitiatedNotification(1, TimeSpan.FromSeconds(1)));
+
+        // Act
+        system.InputService.UpdateInputCapture(TimeSpan.FromSeconds(0.6));
+        var timeoutsBefore = timeouts.Count;
+        system.InputService.UpdateInputCapture(TimeSpan.FromSeconds(0.6));
+
+        // Assert
+        Assert.Equal(0, timeoutsBefore);
+        Assert.Single(timeouts);
+        Assert.Null(system.InputService.UserContexts.Single().EditorInputCaptureTimeout);
     }
 
     #endregion

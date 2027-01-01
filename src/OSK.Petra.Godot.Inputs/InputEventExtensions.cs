@@ -68,6 +68,8 @@ public static class InputEventExtensions
         var deviceIdentifier = inputEvent.GetRuntimeDeviceIdentifier();
         return inputEvent switch
         {
+            // Godot repeats the event of a key that is held, but only the press itself is new input
+            InputEventKey { Echo: true } => null,
             InputEventKey keyEvent => new(deviceIdentifier, KeyboardKeyInput.GetId(keyEvent.Keycode), deltaTime, keyEvent.Pressed ? PowerEvent.Full() : PowerEvent.Zero()),
             InputEventMouseButton mouseButton => new(deviceIdentifier, MouseButtonInput.GetId(mouseButton.ButtonIndex), deltaTime, mouseButton.Pressed ? PowerEvent.Full() : PowerEvent.Zero()),
             InputEventMouseMotion mouseMotion => new(deviceIdentifier, MouseMovement.MouseMovementId, deltaTime, new PointerEvent(mouseMotion.GlobalPosition.ToNumerics2())),

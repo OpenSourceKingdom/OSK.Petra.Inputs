@@ -11,6 +11,8 @@ internal interface IInputService
 
     void Update(TimeSpan delta);
 
+    void UpdateInputCapture(TimeSpan delta);
+
     bool AreUserActionsSurpressed(int userId, int actionGroupId);
 
     Task<Output> InitializeAsync(CancellationToken cancellationToken = default);

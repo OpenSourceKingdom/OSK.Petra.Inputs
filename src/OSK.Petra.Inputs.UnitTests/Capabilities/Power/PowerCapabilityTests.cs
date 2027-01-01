@@ -125,7 +125,7 @@ public class PowerCapabilityTests
             .Returns(existingDetails);
 
         // Act
-        capability.Process(_mockContext.Object, _mockState.Object, new PowerEvent(PowerAxis.Neutral, .1f), TimeSpan.FromSeconds(2));
+        capability.Process(_mockContext.Object, _mockState.Object, PowerEvent.Zero(), TimeSpan.FromSeconds(2));
 
         // Assert
         _mockState.Verify(m => m.Dispose(), Times.Once);
@@ -155,7 +155,7 @@ public class PowerCapabilityTests
         _mockState.SetupGet(m => m.Input).Returns(_mockInput.Object);
 
         // Act
-        capability.Process(_mockContext.Object, _mockState.Object, new PowerEvent(PowerAxis.One, .1f), TimeSpan.FromSeconds(1));
+        capability.Process(_mockContext.Object, _mockState.Object, PowerEvent.Zero(PowerAxis.One), TimeSpan.FromSeconds(1));
 
         // Assert
         _mockState.Verify(m => m.Dispose(), Times.Once);
@@ -271,6 +271,164 @@ public class PowerCapabilityTests
 
         // Assert
         mockVirtualContext.Verify(m => m.GetOrCreateState(It.IsAny<IVirtualInput>(), It.IsAny<Func<IInputEvent[]>>()), Times.Once);
+    }
+
+    [Theory]
+    [InlineData(InputPhase.Start, 1)]
+    [InlineData(InputPhase.Active, 6)]
+    [InlineData(InputPhase.End, 1)]
+    public void Process_InputHeldPastThresholdAndReleased_TriggersPhaseExpectedTimes(InputPhase phase, int expectedCount)
+    {
+        // Arrange
+        var system = new TestInputSystem(phase);
+
+        // Act - the default threshold of 0.1 seconds is reached on the 5th of 10 updates of 20 ms
+        system.Press(TestInputSystem.JumpId);
+        system.Update(frames: 10);
+        system.Release(TestInputSystem.JumpId);
+        system.Update(frames: 3);
+
+        // Assert
+        Assert.Equal(expectedCount, system.Actions.Count);
+    }
+
+    [Theory]
+    [InlineData(InputPhase.Start, 1)]
+    [InlineData(InputPhase.Active, 0)]
+    [InlineData(InputPhase.End, 1)]
+    public void Process_InputReleasedBeforeThreshold_SkipsActivePhase(InputPhase phase, int expectedCount)
+    {
+        // Arrange
+        var system = new TestInputSystem(phase);
+
+        // Act
+        system.Press(TestInputSystem.JumpId);
+        system.Update(frames: 2);
+        system.Release(TestInputSystem.JumpId);
+        system.Update(frames: 3);
+
+        // Assert
+        Assert.Equal(expectedCount, system.Actions.Count);
+    }
+
+    [Theory]
+    [InlineData(InputPhase.Start, 1)]
+    [InlineData(InputPhase.Active, 6)]
+    [InlineData(InputPhase.End, 1)]
+    public void Process_CombinationHeldPastThresholdAndReleased_TriggersPhaseExpectedTimes(InputPhase phase, int expectedCount)
+    {
+        // Arrange
+        var system = new TestInputSystem(phase);
+
+        // Act - a combination starts on the first update after all of its inputs are pressed
+        system.Press(TestInputSystem.FirstCombinationId);
+        system.Press(TestInputSystem.SecondCombinationId);
+        system.Update(frames: 10);
+        system.Release(TestInputSystem.SecondCombinationId);
+        system.Update(frames: 3);
+
+        // Assert
+        Assert.Equal(expectedCount, system.Actions.Count);
+        Assert.All(system.Actions, action => Assert.Equal("Save", action));
+    }
+
+    [Fact]
+    public void Process_CombinationInputPressedAgain_StartsCombinationAgain()
+    {
+        // Arrange
+        var system = new TestInputSystem();
+        system.Press(TestInputSystem.FirstCombinationId);
+
+        // Act
+        for (var i = 0; i < 2; i++)
+        {
+            system.Press(TestInputSystem.SecondCombinationId);
+            system.Update(frames: 2);
+            system.Release(TestInputSystem.SecondCombinationId);
+            system.Update(frames: 3);
+        }
+
+        // Assert
+        Assert.Equal(["Save", "Save"], system.Actions);
+    }
+
+    [Fact]
+    public void Process_CombinationOnNamedGamepad_TriggersGenericCombination()
+    {
+        // Arrange
+        var system = new TestInputSystem();
+        var gamepad = DeviceIdentities.Gamepad(DeviceFamily.Xbox, "Xbox Controller");
+
+        // Act
+        system.Send(gamepad, TestInputSystem.FirstCombinationId, PowerEvent.Full());
+        system.Send(gamepad, TestInputSystem.SecondCombinationId, PowerEvent.Full());
+        system.Update();
+
+        // Assert
+        Assert.Equal(["Save"], system.Actions);
+    }
+
+    [Fact]
+    public void Process_PressedAgainWithinReactivationTime_CountsPresses()
+    {
+        // Arrange
+        var system = new TestInputSystem(reactivationTime: TimeSpan.FromMilliseconds(100));
+
+        // Act
+        system.Press(TestInputSystem.JumpId);
+        system.Update(frames: 2);
+        system.Release(TestInputSystem.JumpId);
+        system.Update(frames: 2);
+        system.Press(TestInputSystem.JumpId);
+
+        // Assert
+        Assert.Equal([1, 2], system.ActivationCounts);
+    }
+
+    [Fact]
+    public void Process_PressedAgainAfterReactivationTime_RestartsCount()
+    {
+        // Arrange
+        var system = new TestInputSystem(reactivationTime: TimeSpan.FromMilliseconds(100));
+
+        // Act
+        system.Press(TestInputSystem.JumpId);
+        system.Release(TestInputSystem.JumpId);
+        system.Update(frames: 10);
+        system.Press(TestInputSystem.JumpId);
+
+        // Assert
+        Assert.Equal([1, 1], system.ActivationCounts);
+    }
+
+    [Fact]
+    public void Process_PressedAgainBeforeUpdate_TriggersBothPresses()
+    {
+        // Arrange
+        var system = new TestInputSystem();
+
+        // Act
+        system.Press(TestInputSystem.JumpId);
+        system.Release(TestInputSystem.JumpId);
+        system.Press(TestInputSystem.JumpId);
+
+        // Assert
+        Assert.Equal(["Jump", "Jump"], system.Actions);
+    }
+
+    [Theory]
+    [InlineData(0.8f)]
+    [InlineData(-0.8f)]
+    public void Process_StickMoved_ReportsPowerWithDirection(float power)
+    {
+        // Arrange
+        var system = new TestInputSystem();
+
+        // Act
+        system.Send(DeviceIdentities.GenericGamepad, TestInputSystem.MoveId, PowerEvent.Activate(PowerAxis.X, power));
+
+        // Assert
+        Assert.Equal(power, Assert.Single(system.Powers), 0.001);
     }
 
     #endregion
